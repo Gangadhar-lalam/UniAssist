@@ -3,6 +3,7 @@ uvicorn
 python-dotenv
 psycopg2-binary
 pgvector
+psycopg[binary]
 
 sentence-transformers
 torch
