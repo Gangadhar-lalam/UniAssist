@@ -1,0 +1,89 @@
+
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&display=swap');
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: 'DM Sans', sans-serif;
+  background: #f8fafc;
+  color: #172033;
+}
+
+button,
+textarea {
+  font-family: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+/* Loading indicator */
+
+.loading-text {
+  color: #7b8aa2;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 8px;
+}
+
+.loading-dot {
+  width: 9px;
+  height: 9px;
+  background: #3563e9;
+  border-radius: 50%;
+  animation: pulse 1s infinite ease-in-out;
+}
+
+@keyframes pulse {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+/* Source document information */
+
+.source-item {
+  flex-wrap: wrap;
+}
+
+.source-item span {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.source-item strong {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.source-item small {
+  color: #8792a4;
+  font-size: 10px;
+}
+
+/* Disabled controls */
+
+.send-button:disabled,
+.suggestion-card:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+

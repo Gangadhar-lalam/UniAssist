@@ -1,0 +1,13 @@
+streamlit
+python-dotenv
+pymupdf
+sentence-transformers
+psycopg2-binary
+pgvector
+langchain
+langchain-core
+langchain-community
+langchain-text-splitters
+langchain-groq
+langgraph
+pandas
