@@ -6,15 +6,21 @@ Normal semantic + keyword hybrid retrieval remains the fallback for other querie
 """
 
 import re
-from sentence_transformers import SentenceTransformer
+from functools import lru_cache
 
 from database.connection import get_connection
 from database.vector_store import search_similar_chunks, search_keyword_chunks
 
-embedding_model = SentenceTransformer(
-    "sentence-transformers/all-MiniLM-L6-v2",
-    local_files_only=True,
-)
+
+@lru_cache(maxsize=1)
+def get_embedding_model():
+    """Load and cache the embedding model only when semantic retrieval is needed."""
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer(
+        "sentence-transformers/all-MiniLM-L6-v2",
+        local_files_only=True,
+    )
 
 STOP_WORDS = {
     "what", "which", "where", "when", "does", "give", "show", "tell",
@@ -218,7 +224,11 @@ def retrieve_context(question, top_k=16, document_id=None):
         if syllabus:
             return syllabus
 
-    query_embedding = embedding_model.encode(question, normalize_embeddings=True)
+    model = get_embedding_model()
+    query_embedding = model.encode(
+        question,
+        normalize_embeddings=True,
+    )
     semantic_results = search_similar_chunks(
         query_embedding=query_embedding,
         top_k=top_k,
