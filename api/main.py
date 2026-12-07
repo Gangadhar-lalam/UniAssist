@@ -22,7 +22,17 @@ app = FastAPI(
     description="API for the RGUKT Srikakulam University Assistant",
     version="1.0.0",
 )
+from fastapi.middleware.cors import CORSMiddleware
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://uni-assist-rho.vercel.app",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # --------------------------------------------------
 # 2. Configure CORS
