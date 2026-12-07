@@ -1,28 +1,41 @@
+# UniAssist - consolidated Python dependencies
+# Backend API
 fastapi
-uvicorn
+uvicorn[standard]
 python-dotenv
+python-multipart
+requests
+
+# PostgreSQL + pgvector
+psycopg[binary]
 psycopg2-binary
 pgvector
-psycopg[binary]
 
-sentence-transformers
-torch
-transformers
-
-groq
+# LangChain + LangGraph RAG pipeline
 langchain
+langchain-core
 langchain-community
 langchain-text-splitters
 langchain-groq
 langgraph
 langgraph-checkpoint-postgres
+groq
 
+# Sentence-transformer embeddings
+sentence-transformers
+torch
+transformers
+numpy
+scikit-learn
+
+# Document loading, PDF parsing and admin document conversion
+docling
 pypdf
 pymupdf
 pdfplumber
 
-numpy
+# Data processing / project utilities
 pandas
-scikit-learn
-requests
+
+# Streamlit interface / local project tools
 streamlit
