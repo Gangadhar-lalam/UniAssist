@@ -15,6 +15,7 @@ langchain-community
 langchain-text-splitters
 langchain-groq
 langgraph
+langgraph-checkpoint-postgres
 
 pypdf
 pymupdf
