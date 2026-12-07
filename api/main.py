@@ -72,10 +72,12 @@ class TokenQueueCallback(BaseCallbackHandler):
 
     def __init__(self, token_queue):
         self.token_queue = token_queue
+        self.token_count = 0
 
     def on_llm_new_token(self, token: str, **kwargs):
         if token:
-            self.token_queue.put(token)    
+            self.token_count += 1
+            self.token_queue.put(token)
 
 
 # --------------------------------------------------
@@ -177,7 +179,6 @@ def chat(request: ChatRequest):
 
 @app.post("/chat/stream")
 def stream_chat(request: ChatRequest):
-
     question = request.question.strip()
 
     if not question:
@@ -190,42 +191,44 @@ def stream_chat(request: ChatRequest):
 
     token_queue = queue.Queue()
     stop_signal = object()
-
     callback = TokenQueueCallback(token_queue)
 
     def run_graph():
-
         try:
-            run_chat(
+            result = run_chat(
                 question=question,
                 thread_id=thread_id,
                 callbacks=[callback],
             )
 
+            # If no tokens were streamed, send the final answer.
+            if callback.token_count == 0:
+                answer = result.get("answer", "")
+                if answer:
+                    token_queue.put(answer)
+
         except Exception as error:
+            print("Streaming error:", error)
             token_queue.put(error)
 
         finally:
             token_queue.put(stop_signal)
 
     def generate_tokens():
-
         worker = threading.Thread(
             target=run_graph,
             daemon=True,
         )
-
         worker.start()
 
         while True:
-
             item = token_queue.get()
 
             if item is stop_signal:
                 break
 
             if isinstance(item, Exception):
-                print("Streaming error:", item)
+                yield f"\\nError: {item}"
                 break
 
             yield item
@@ -240,9 +243,6 @@ def stream_chat(request: ChatRequest):
     )
 
 
-
-# --------------------------------------------------
-# 7. Delete a conversation
 # --------------------------------------------------
 
 @app.delete("/conversations/{thread_id}")
