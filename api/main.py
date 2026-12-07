@@ -1,7 +1,6 @@
 import queue
 import threading
 
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.callbacks import BaseCallbackHandler
 from typing import Optional
@@ -10,8 +9,6 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-
-from rag.graph import run_chat
 
 from rag.graph import run_chat, get_checkpoint_connection_string
 from langgraph.checkpoint.postgres import PostgresSaver

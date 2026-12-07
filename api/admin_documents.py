@@ -9,23 +9,6 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
-from docling.document_converter import DocumentConverter
-
-from database.connection import get_connection
-from database.vector_store import (
-    find_document_by_hash,
-    get_all_document_texts,
-    get_document_record,
-    get_document_text,
-    replace_document_chunks,
-)
-from ingestion.chunker import chunk_document
-from ingestion.document_loader import (
-    RAW_DOCUMENTS_DIR,
-    calculate_file_hash,
-    generate_document_id,
-)
-from ingestion.embedding_generator import embed_chunks
 
 load_dotenv()
 
@@ -90,6 +73,7 @@ def _read_pending(pending_id: str):
 
 
 def _list_documents():
+    from database.connection import get_connection
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -111,6 +95,17 @@ def list_documents(_=Depends(require_admin)):
 
 @router.post("/documents/upload")
 def upload_document(file: UploadFile = File(...), _=Depends(require_admin)):
+    # Load PDF and ingestion libraries only when an admin uploads a document.
+    from docling.document_converter import DocumentConverter
+    from database.vector_store import (
+        find_document_by_hash, get_all_document_texts, get_document_record,
+        get_document_text,
+    )
+    from ingestion.chunker import chunk_document
+    from ingestion.document_loader import (
+        RAW_DOCUMENTS_DIR, calculate_file_hash, generate_document_id,
+    )
+
     filename = _safe_filename(file.filename)
     STAGING_DIR.mkdir(parents=True, exist_ok=True)
     pending_id = uuid.uuid4().hex
@@ -232,6 +227,12 @@ def upload_document(file: UploadFile = File(...), _=Depends(require_admin)):
 
 @router.post("/documents/{pending_id}/approve")
 def approve_document(pending_id: str, _=Depends(require_admin)):
+    # Heavy PDF parsing and embedding packages are loaded only on approval.
+    from docling.document_converter import DocumentConverter
+    from database.vector_store import replace_document_chunks
+    from ingestion.chunker import chunk_document
+    from ingestion.embedding_generator import embed_chunks
+
     folder, staged_pdf, pending = _read_pending(pending_id)
     target_path = Path(pending["target_path"])
     target_path.parent.mkdir(parents=True, exist_ok=True)
