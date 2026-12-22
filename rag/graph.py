@@ -109,7 +109,7 @@ _ANAPHORA_RE = re.compile(
     re.IGNORECASE,
 )
 
-_COURSE_CODE_RE = re.compile(r"\b\d{2}[A-Z]{2}\d{4}\b", re.IGNORECASE)
+_COURSE_CODE_RE = re.compile(r"\b\d{2}[A-Z]{2}\s?[A-Z0-9]{4}\b", re.IGNORECASE)
 
 _FOLLOWUP_EXACT_SET = {
     "why", "how", "yes", "no", "ok", "okay", "details", "more",

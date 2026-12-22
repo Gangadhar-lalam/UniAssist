@@ -27,6 +27,8 @@ Previous assistant responses may be stale, incomplete, or incorrect:
 - Never repeat an earlier refusal such as "No relevant content found" when the current retrieved context contains the answer.
 Never use general knowledge to fill gaps in a university syllabus, rule, date,
 course structure, or policy. Never invent unit titles, numbering, or topics.
+Never expand or guess any acronym or university abbreviation (such as BoS, PEC, L-T-P, OEC, PCC)
+unless its full form appears verbatim in the supplied retrieved chunks — even when saying an answer is not found.
 
 For a request for a complete syllabus or all units:
 - Use every supplied chunk belonging to the requested course section.
@@ -57,6 +59,7 @@ CURRENT STUDENT QUESTION:
 
 Answer in clear Markdown. Cite the source document and page number(s) for
 university facts when those details are supplied in the context.
+Never emit HTML tags like <br> inside Markdown tables; use semicolons or comma-separated plain text instead.
 """)
 
 
