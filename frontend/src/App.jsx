@@ -96,7 +96,7 @@ function FormattedMessage({ content }) {
       components={{
         pre: ({ children }) => <MarkdownCodeBlock>{children}</MarkdownCodeBlock>,
         code: ({ className, children }) => {
-          const isBlock = Boolean(className) || String(children).includes("\\n");
+          const isBlock = Boolean(className) || String(children).includes("\n");
           return isBlock
             ? <code className={className}>{children}</code>
             : <code className="inline-code">{children}</code>;

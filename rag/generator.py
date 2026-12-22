@@ -20,8 +20,11 @@ llm = ChatGroq(
 rag_prompt = ChatPromptTemplate.from_template("""
 You are UniAssist, the university assistant for RGUKT Srikakulam.
 
-Use conversation history only to understand follow-up questions.
-For university facts, use ONLY the supplied university document context.
+Use conversation history only to understand follow-up questions, never to establish official university facts.
+For university facts, use ONLY the current supplied UNIVERSITY DOCUMENT CONTEXT as the authoritative source.
+Previous assistant responses may be stale, incomplete, or incorrect:
+- If any previous assistant response conflicts with the current retrieved context, always follow the current retrieved context.
+- Never repeat an earlier refusal such as "No relevant content found" when the current retrieved context contains the answer.
 Never use general knowledge to fill gaps in a university syllabus, rule, date,
 course structure, or policy. Never invent unit titles, numbering, or topics.
 
@@ -79,7 +82,7 @@ def generate_answer(
             f"Pages: {page_info}\n"
             f"Content: {result.get('content', '')}"
         )
-
+    
     context = (
         "\n\n".join(context_parts)
         if context_parts

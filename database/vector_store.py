@@ -291,7 +291,7 @@ def search_similar_chunks(query_embedding, top_k=5, document_id=None):
             if document_id:
                 cur.execute(
                     """
-                    SELECT id, document_id, document_name,
+                    SELECT id, document_id, document_name, chunk_index,
                            page_number, page_numbers, chunk_type,
                            content, metadata,
                            1 - (embedding <=> %s) AS similarity
@@ -306,7 +306,7 @@ def search_similar_chunks(query_embedding, top_k=5, document_id=None):
             else:
                 cur.execute(
                     """
-                    SELECT id, document_id, document_name,
+                    SELECT id, document_id, document_name, chunk_index,
                            page_number, page_numbers, chunk_type,
                            content, metadata,
                            1 - (embedding <=> %s) AS similarity
@@ -324,37 +324,177 @@ def search_similar_chunks(query_embedding, top_k=5, document_id=None):
 
 
 
-def search_keyword_chunks(search_terms, limit=15):
-    """Find chunks containing exact syllabus/course keywords using PostgreSQL ILIKE."""
+def search_keyword_chunks(search_terms, limit=15, document_id=None):
+    """Find chunks using PostgreSQL full-text search (with IDF weighting) plus exact code matching.
+
+    Falls back gracefully to case-insensitive matching for course codes/numeric tokens.
+    """
+    import math
+    import re
+
     terms = []
+    seen = set()
     for term in search_terms or []:
-        term = str(term).strip()
-        if len(term) >= 3 and term.lower() not in {t.lower() for t in terms}:
-            terms.append(term)
+        cleaned = str(term).strip()
+        if not cleaned:
+            continue
+        has_digit = any(ch.isdigit() for ch in cleaned)
+        if not has_digit and len(cleaned) < 3:
+            continue
+        if has_digit and len(cleaned) < 2:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            terms.append(cleaned)
+            seen.add(key)
     terms = terms[:12]
     if not terms:
         return []
 
-    conditions = " OR ".join(["content ILIKE %s" for _ in terms] +
-                             ["document_name ILIKE %s" for _ in terms])
-    score_parts = ["CASE WHEN content ILIKE %s THEN 1 ELSE 0 END" for _ in terms]
-    score_parts += ["CASE WHEN document_name ILIKE %s THEN 2 ELSE 0 END" for _ in terms]
-    score_expression = " + ".join(score_parts)
-    patterns = [f"%{term}%" for term in terms]
+    code_terms = []
+    text_terms = []
+    for term in terms:
+        if any(ch.isdigit() for ch in term) or "%" in term:
+            code_terms.append(term)
+        else:
+            normalized = re.sub(r"[-/]+", " ", term).strip()
+            if normalized:
+                text_terms.append(normalized)
 
-    query = f"""
-        SELECT id, document_id, document_name,
-               page_number, page_numbers, chunk_type,
-               content, metadata,
-               ({score_expression}) AS keyword_score
-        FROM document_chunks
-        WHERE {conditions}
-        ORDER BY keyword_score DESC, document_name, chunk_index
-        LIMIT %s;
-    """
-    params = tuple(patterns + patterns + patterns + patterns + [limit])
+    if not code_terms and not text_terms:
+        return []
+
     with get_connection() as conn:
         with conn.cursor() as cur:
+            # 1. Measure corpus size and per-term document frequency in one pass
+            #    so rare topic terms (e.g. "attendance", "malpractice") outweigh
+            #    common words (e.g. "examination", "student", "course").
+            df_exprs = []
+            df_params = []
+            for term in text_terms:
+                df_exprs.append(
+                    "COUNT(*) FILTER (WHERE to_tsvector('english', content) @@ plainto_tsquery('english', %s))"
+                )
+                df_params.append(term)
+            for term in code_terms:
+                df_exprs.append(
+                    "COUNT(*) FILTER (WHERE content ILIKE %s OR REPLACE(content, ' ', '') ILIKE %s)"
+                )
+                df_params.extend([f"%{term}%", f"%{term.replace(' ', '')}%"])
+
+            where_doc = "WHERE document_id = %s" if document_id else ""
+            doc_params = [document_id] if document_id else []
+
+            cur.execute(
+                f"SELECT COUNT(*), {', '.join(df_exprs)} FROM document_chunks {where_doc};",
+                tuple(df_params + doc_params),
+            )
+            stats = cur.fetchone()
+            total_docs = stats[0] or 1
+            raw_dfs = stats[1:]
+
+            weighted_terms = []
+            for idx, term in enumerate(text_terms):
+                df = raw_dfs[idx]
+                if df > 0:
+                    idf = math.log((total_docs + 1.0) / (df + 1.0)) + 1.0
+                    weighted_terms.append(("text", term, idf))
+
+            offset = len(text_terms)
+            for idx, term in enumerate(code_terms):
+                df = raw_dfs[offset + idx]
+                if df > 0:
+                    # Exact codes/percentages get a modest specificity bonus.
+                    idf = math.log((total_docs + 1.0) / (df + 1.0)) + 1.5
+                    weighted_terms.append(("code", term, idf))
+
+            if not weighted_terms:
+                return []
+
+            # 2. Score matching chunks using IDF-weighted distinct term matches
+            #    plus PostgreSQL ts_rank_cd density/proximity score (norm=32).
+            match_conditions = []
+            cond_params = []
+            idf_score_parts = []
+            idf_params = []
+            matched_count_parts = []
+            count_params = []
+            rank_parts = []
+            rank_params = []
+
+            for kind, term, idf in weighted_terms:
+                if kind == "text":
+                    cond = "to_tsvector('english', content) @@ plainto_tsquery('english', %s)"
+                    match_conditions.append(cond)
+                    cond_params.append(term)
+
+                    idf_score_parts.append(f"CASE WHEN {cond} THEN %s ELSE 0.0 END")
+                    idf_params.extend([term, idf])
+
+                    matched_count_parts.append(f"CASE WHEN {cond} THEN 1 ELSE 0 END")
+                    count_params.append(term)
+
+                    rank_parts.append(
+                        "ts_rank_cd(to_tsvector('english', content), plainto_tsquery('english', %s), 32) * %s"
+                    )
+                    rank_params.extend([term, idf])
+                else:
+                    pat = f"%{term}%"
+                    pat_nospace = f"%{term.replace(' ', '')}%"
+                    cond = "(content ILIKE %s OR REPLACE(content, ' ', '') ILIKE %s)"
+                    match_conditions.append(cond)
+                    cond_params.extend([pat, pat_nospace])
+
+                    idf_score_parts.append(f"CASE WHEN {cond} THEN %s ELSE 0.0 END")
+                    idf_params.extend([pat, pat_nospace, idf])
+
+                    matched_count_parts.append(f"CASE WHEN {cond} THEN 1 ELSE 0 END")
+                    count_params.extend([pat, pat_nospace])
+
+            # Small tie-breaker boost for matching query terms in document_name
+            # ONLY when the chunk content already matched at least one term.
+            doc_name_parts = []
+            doc_name_params = []
+            for kind, term, _idf in weighted_terms:
+                doc_name_parts.append("CASE WHEN document_name ILIKE %s THEN 0.25 ELSE 0.0 END")
+                doc_name_params.append(f"%{term.replace(' ', '%')}%")
+
+            where_match = "(" + " OR ".join(match_conditions) + ")"
+            if document_id:
+                where_match = f"document_id = %s AND {where_match}"
+                filter_params = [document_id] + cond_params
+            else:
+                filter_params = cond_params
+
+            idf_expr = " + ".join(idf_score_parts)
+            matched_expr = " + ".join(matched_count_parts)
+            rank_expr = " + ".join(rank_parts) if rank_parts else "0.0"
+            doc_name_expr = " + ".join(doc_name_parts) if doc_name_parts else "0.0"
+
+            query = f"""
+                WITH matched AS (
+                    SELECT id, document_id, document_name, chunk_index,
+                           page_number, page_numbers, chunk_type,
+                           content, metadata,
+                           ({idf_expr}) AS idf_score,
+                           ({matched_expr}) AS matched_terms,
+                           ({rank_expr}) AS ts_score,
+                           ({doc_name_expr}) AS doc_name_boost
+                    FROM document_chunks
+                    WHERE {where_match}
+                )
+                SELECT id, document_id, document_name, chunk_index,
+                       page_number, page_numbers, chunk_type,
+                       content, metadata,
+                       ROUND((idf_score + ts_score + doc_name_boost)::numeric, 4)::double precision AS keyword_score,
+                       matched_terms
+                FROM matched
+                ORDER BY keyword_score DESC, matched_terms DESC, ts_score DESC, id
+                LIMIT %s;
+            """
+            params = tuple(
+                idf_params + count_params + rank_params + doc_name_params + filter_params + [limit]
+            )
             cur.execute(query, params)
             columns = [desc.name for desc in cur.description]
             return [dict(zip(columns, row)) for row in cur.fetchall()]

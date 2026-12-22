@@ -225,7 +225,7 @@ def stream_chat(request: ChatRequest):
                 break
 
             if isinstance(item, Exception):
-                yield f"\\nError: {item}"
+                yield f"\nError: {item}"
                 break
 
             yield item

@@ -22,6 +22,38 @@ def get_embedding_model():
         local_files_only=True,
     )
 
+
+@lru_cache(maxsize=1)
+def get_reranker_model():
+    """Load and cache a local cross-encoder reranker if available offline."""
+    import os
+    from pathlib import Path
+    from sentence_transformers import CrossEncoder
+
+    model_name = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    try:
+        return CrossEncoder(model_name, local_files_only=True)
+    except Exception:
+        # Check the standard HuggingFace snapshot directory when files are
+        # cached without a complete hub blob index.
+        cache_root = (
+            Path(os.path.expanduser("~"))
+            / ".cache"
+            / "huggingface"
+            / "hub"
+            / "models--cross-encoder--ms-marco-MiniLM-L-6-v2"
+            / "snapshots"
+        )
+        if cache_root.exists():
+            for snap in sorted(cache_root.iterdir(), reverse=True):
+                if (snap / "config.json").exists() and (snap / "model.safetensors").exists():
+                    try:
+                        return CrossEncoder(str(snap), local_files_only=True)
+                    except Exception:
+                        continue
+    return None
+
+
 STOP_WORDS = {
     "what", "which", "where", "when", "does", "give", "show", "tell",
     "want", "need", "please", "about", "from", "with", "that", "this",
@@ -31,6 +63,33 @@ STOP_WORDS = {
     "including", "detailed", "topics", "every", "entire", "semester",
     "explain", "list", "describe", "please", "can", "you", "from",
 }
+
+# Additional low-discriminative question/policy words excluded from keyword
+# search (kept separate from STOP_WORDS so syllabus matching is unchanged).
+QUERY_STOP_WORDS = STOP_WORDS | {
+    "who", "whom", "whose", "why", "how", "did", "done", "needed", "these",
+    "those", "had", "was", "were", "any", "could", "would", "should", "must",
+    "may", "might", "will", "shall", "your", "our", "its", "not", "many",
+    "much", "get", "gets", "made", "make", "allowed",
+    "minimum", "maximum", "required", "require", "requires", "appear",
+    "appears", "take", "write", "rule", "rules", "guideline", "guidelines",
+    "policy", "policies", "during", "towards", "toward", "under", "into",
+    "over", "after", "before", "between", "within", "student", "students",
+    "university", "college", "rgukt", "srikakulam", "campus",
+}
+
+# Non-policy/meta documents (project reports, test fixtures, personal resumes)
+# are suppressed for general university queries unless explicitly requested.
+_NON_POLICY_DOC_HINTS = (
+    ("test_document", ("test document", "test_document", "test001")),
+    ("project_documentation", ("project documentation", "major project", "notebook", "rag", "minilm", "embedding", "retrieval")),
+    ("resume", ("resume", "cv", "curriculum vitae")),
+    ("verification_report", ("verification report", "verification_report")),
+)
+
+SECTION_HEADING_RE = re.compile(
+    r"^\s*((?:\d+(?:\.\d+)*\.?\s+[A-Z][A-Za-z0-9 &()/-]{2,60}:?)|(?:Annexure[-\s]*\d+\s*:\s*[A-Za-z0-9 &()/-]{2,60}))",
+)
 
 UNIT_PATTERN = re.compile(r"\bunit\s*[-–:]?\s*(i{1,3}|iv|v|vi|1|2|3|4|5|6)\b", re.I)
 UNIT_TO_NUMBER = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6,
@@ -47,6 +106,95 @@ def _extract_search_terms(question):
             terms.append(cleaned)
             seen.add(lowered)
     return terms[:15]
+
+
+def _extract_keyword_terms(question):
+    """Extract discriminative terms for hybrid keyword retrieval.
+
+    Drops generic question/policy filler words while preserving topic nouns,
+    hyphenated compounds (e.g. 'end-semester'), course codes, and percentages.
+    """
+    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9&+%.-]*", question or "")
+    terms, seen = [], set()
+    for token in tokens:
+        cleaned = token.strip(".,;:()[]{}")
+        lowered = cleaned.lower()
+        has_digit = any(ch.isdigit() for ch in cleaned)
+        valid_len = len(cleaned) >= 2 if has_digit else len(cleaned) >= 3
+        if valid_len and lowered not in QUERY_STOP_WORDS and lowered not in seen:
+            terms.append(cleaned)
+            seen.add(lowered)
+    if not terms:
+        return _extract_search_terms(question)
+    return terms[:12]
+
+
+def _should_skip_document(question, document_name):
+    """Skip meta/test/resume artifacts unless the query explicitly targets them."""
+    doc_lower = (document_name or "").lower()
+    q_lower = (question or "").lower()
+    for doc_hint, query_triggers in _NON_POLICY_DOC_HINTS:
+        if doc_hint in doc_lower:
+            return not any(trigger in q_lower for trigger in query_triggers)
+    return False
+
+
+def _extract_section_heading(content):
+    """Return a normalized leading section heading (e.g. '8. ATTENDANCE:') if present."""
+    first_line = (content or "").strip().splitlines()[0] if (content or "").strip() else ""
+    match = SECTION_HEADING_RE.match(first_line)
+    if not match:
+        return None
+    return re.sub(r"\s+", " ", match.group(1)).strip().rstrip(":").lower()
+
+
+def _expand_same_section_neighbors(top_item, existing_keys, max_neighbors=2):
+    """Fetch immediately adjacent chunks from the exact same policy section.
+
+    Prevents losing opening/exception clauses (e.g. 8. ATTENDANCE A/B or F/G/H)
+    when the cross-encoder ranks a middle clause (8. ATTENDANCE C/D/E) highest.
+    """
+    doc_id = top_item.get("document_id")
+    center_idx = top_item.get("chunk_index")
+    heading = _extract_section_heading(top_item.get("content", ""))
+    if not doc_id or center_idx is None or not heading:
+        return []
+
+    neighbor_indices = [center_idx - 1, center_idx + 1]
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, document_id, document_name, chunk_index,
+                           page_number, page_numbers, chunk_type,
+                           content, metadata
+                    FROM document_chunks
+                    WHERE document_id = %s
+                      AND chunk_index = ANY(%s)
+                    ORDER BY chunk_index;
+                    """,
+                    (doc_id, neighbor_indices),
+                )
+                rows = cur.fetchall()
+                columns = [desc.name for desc in cur.description]
+    except Exception:
+        return []
+
+    added = []
+    for row in rows:
+        item = dict(zip(columns, row))
+        if _extract_section_heading(item.get("content", "")) != heading:
+            continue
+        key = item.get("id") or (item.get("document_id"), item.get("chunk_index"), item.get("content"))
+        if key in existing_keys:
+            continue
+        item["retrieval_methods"] = ["same_section_neighbor"]
+        added.append(item)
+        existing_keys.add(key)
+        if len(added) >= max_neighbors:
+            break
+    return added
 
 
 def _is_full_syllabus_request(question):
@@ -218,12 +366,16 @@ def _retrieve_syllabus_across_documents(question):
 
 
 def retrieve_context(question, top_k=16, document_id=None):
-    """Hybrid retrieval, with cross-document ordered syllabus retrieval when requested."""
+    """Hybrid retrieval with weighted RRF, cross-encoder reranking, and section awareness.
+
+    Preserves the cross-document ordered syllabus retrieval path unchanged.
+    """
     if _is_full_syllabus_request(question):
         syllabus = _retrieve_syllabus_across_documents(question)
         if syllabus:
             return syllabus
 
+    candidate_k = max(top_k * 2, 32)
     model = get_embedding_model()
     query_embedding = model.encode(
         question,
@@ -231,34 +383,123 @@ def retrieve_context(question, top_k=16, document_id=None):
     )
     semantic_results = search_similar_chunks(
         query_embedding=query_embedding,
-        top_k=top_k,
+        top_k=candidate_k,
         document_id=document_id,
     )
+    keyword_terms = _extract_keyword_terms(question)
     keyword_results = search_keyword_chunks(
-        _extract_search_terms(question),
-        limit=max(top_k, 15),
+        keyword_terms,
+        limit=candidate_k,
+        document_id=document_id,
     )
+
+    rrf_k = 40
+    semantic_weight = 1.2
+    keyword_weight = 1.0
+    filter_meta_docs = document_id is None
 
     merged = {}
     for rank, result in enumerate(semantic_results, start=1):
+        if filter_meta_docs and _should_skip_document(question, result.get("document_name")):
+            continue
         key = result.get("id") or (result.get("document_id"), result.get("chunk_index"), result.get("content"))
         item = dict(result)
         item["retrieval_methods"] = ["semantic"]
-        item["_rrf"] = 1.0 / (60 + rank)
+        item["rrf_score"] = semantic_weight / (rrf_k + rank)
         merged[key] = item
 
     for rank, result in enumerate(keyword_results, start=1):
+        if filter_meta_docs and _should_skip_document(question, result.get("document_name")):
+            continue
         key = result.get("id") or (result.get("document_id"), result.get("chunk_index"), result.get("content"))
         if key in merged:
-            merged[key]["_rrf"] += 1.0 / (60 + rank)
+            merged[key]["rrf_score"] += keyword_weight / (rrf_k + rank)
             merged[key]["retrieval_methods"].append("keyword")
+            merged[key]["keyword_score"] = result.get("keyword_score")
+            merged[key]["matched_terms"] = result.get("matched_terms")
         else:
             item = dict(result)
             item["retrieval_methods"] = ["keyword"]
-            item["_rrf"] = 1.0 / (60 + rank)
+            item["rrf_score"] = keyword_weight / (rrf_k + rank)
             merged[key] = item
 
-    ranked = sorted(merged.values(), key=lambda item: item["_rrf"], reverse=True)
-    for item in ranked:
-        item.pop("_rrf", None)
-    return ranked[:top_k]
+    # If filtering meta docs removed everything (e.g. a tiny test DB), fall back.
+    if not merged and (semantic_results or keyword_results):
+        for rank, result in enumerate(semantic_results, start=1):
+            key = result.get("id") or (result.get("document_id"), result.get("chunk_index"), result.get("content"))
+            item = dict(result)
+            item["retrieval_methods"] = ["semantic"]
+            item["rrf_score"] = semantic_weight / (rrf_k + rank)
+            merged[key] = item
+
+    candidates = sorted(
+        merged.values(),
+        key=lambda item: (item["rrf_score"], item.get("similarity") or 0.0),
+        reverse=True,
+    )
+    for item in candidates:
+        item["rrf_score"] = round(item["rrf_score"], 6)
+
+    if not candidates:
+        return []
+
+    max_final_k = min(top_k, 10)
+    rerank_pool = candidates[: max(top_k * 2, 28)]
+    reranker = get_reranker_model()
+
+    if reranker is not None:
+        pairs = [(question, item.get("content") or "") for item in rerank_pool]
+        scores = reranker.predict(pairs)
+        for item, score in zip(rerank_pool, scores):
+            item["rerank_score"] = round(float(score), 4)
+            if "cross_encoder_rerank" not in item["retrieval_methods"]:
+                item["retrieval_methods"].append("cross_encoder_rerank")
+
+        rerank_pool.sort(
+            key=lambda item: (item["rerank_score"], item.get("rrf_score", 0.0)),
+            reverse=True,
+        )
+
+        # Keep chunks within a calibrated logit gap of the best match so focused
+        # questions drop weakly-related chunks while multi-section questions
+        # (e.g. malpractice tables, fee rules) keep all strongly relevant clauses.
+        top_score = rerank_pool[0]["rerank_score"]
+        max_gap = 4.5
+        selected = [
+            item for item in rerank_pool
+            if item["rerank_score"] >= (top_score - max_gap)
+        ][:max_final_k]
+        if not selected:
+            selected = rerank_pool[:1]
+    else:
+        # Fallback if the local cross-encoder is unavailable.
+        selected = rerank_pool[:min(top_k, 6)]
+
+    # Preserve opening and exception clauses from the exact same policy section
+    # as the top match when they were missed or ranked below a middle clause.
+    if selected:
+        top_item = selected[0]
+        existing_keys = {
+            item.get("id") or (item.get("document_id"), item.get("chunk_index"), item.get("content"))
+            for item in selected
+        }
+        # Re-use already scored metadata from rerank_pool if a neighbor was there.
+        pool_by_id = {item.get("id"): item for item in rerank_pool if item.get("id") is not None}
+        neighbors = _expand_same_section_neighbors(top_item, existing_keys, max_neighbors=2)
+        if neighbors and len(selected) < max_final_k:
+            enriched_neighbors = []
+            for nb in neighbors:
+                if len(selected) + len(enriched_neighbors) >= max_final_k:
+                    break
+                cached = pool_by_id.get(nb.get("id"))
+                if cached is not None:
+                    merged_nb = dict(cached)
+                    if "same_section_neighbor" not in merged_nb["retrieval_methods"]:
+                        merged_nb["retrieval_methods"] = list(merged_nb["retrieval_methods"]) + ["same_section_neighbor"]
+                    enriched_neighbors.append(merged_nb)
+                else:
+                    enriched_neighbors.append(nb)
+            # Keep the top chunk first, then its same-section siblings in source order.
+            selected = [selected[0]] + enriched_neighbors + selected[1:]
+
+    return selected[:top_k]
