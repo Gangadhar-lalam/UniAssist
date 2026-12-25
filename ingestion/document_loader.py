@@ -1,8 +1,7 @@
-from pathlib import Path
+"""PDF discovery, SHA-256 fingerprinting, and stable document ID helpers."""
+
 from hashlib import sha256
-
-from docling.document_converter import DocumentConverter
-
+from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RAW_DOCUMENTS_DIR = PROJECT_ROOT / "data" / "raw_pdfs"
@@ -30,10 +29,7 @@ def calculate_file_hash(file_path, block_size=1024 * 1024):
 
 
 def generate_document_id(file_path):
-    """
-    Generate a stable ID from the path relative to data/raw_pdfs.
-    Replacing a PDF at the same path keeps its document_id.
-    """
+    """Generate a stable ID from the path relative to data/raw_pdfs."""
     file_path = Path(file_path).resolve()
     relative_path = file_path.relative_to(
         RAW_DOCUMENTS_DIR.resolve()
@@ -41,20 +37,3 @@ def generate_document_id(file_path):
 
     path_hash = sha256(relative_path.encode("utf-8")).hexdigest()[:12]
     return f"DOC_{path_hash}"
-
-
-def load_document(file_path, converter=None):
-    """Convert one PDF using Docling and return its metadata."""
-    if converter is None:
-        converter = DocumentConverter()
-
-    file_path = Path(file_path)
-    conversion_result = converter.convert(str(file_path))
-
-    return {
-        "document_id": generate_document_id(file_path),
-        "document_name": file_path.name,
-        "source_path": str(file_path.resolve()),
-        "file_hash": calculate_file_hash(file_path),
-        "document": conversion_result.document,
-    }

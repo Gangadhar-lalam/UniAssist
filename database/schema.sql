@@ -1,47 +1,58 @@
--- UniAssist document chunks and document registry.
--- Safe to run against an existing database; existing chunks are preserved.
+-- UniAssist Parent-Child RAG schema.
+-- Drops legacy document_chunks and installs parent_sections + child_chunks.
 
-CREATE TABLE IF NOT EXISTS document_chunks (
-    id BIGSERIAL PRIMARY KEY,
+
+CREATE TABLE IF NOT EXISTS parent_sections (
+    parent_id TEXT PRIMARY KEY,
     document_id TEXT NOT NULL,
     document_name TEXT NOT NULL,
-    chunk_index INTEGER,
-    page_number INTEGER,
-    page_numbers INTEGER[],
-    chunk_type TEXT NOT NULL,
+    branch TEXT,
+    section_type TEXT NOT NULL
+        CHECK (section_type IN ('course', 'lab', 'semester_table', 'definition', 'policy', 'toc', 'general')),
+    course_code TEXT,
+    course_title TEXT,
+    semester_code TEXT,
+    page_start INTEGER NOT NULL,
+    page_end INTEGER NOT NULL,
+    title TEXT,
     content TEXT NOT NULL,
-    embedding VECTOR(384) NOT NULL,
-    metadata JSONB DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    token_count INTEGER NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- Migration for databases where document_chunks already exists.
-ALTER TABLE document_chunks
-    ADD COLUMN IF NOT EXISTS chunk_index INTEGER;
+CREATE TABLE IF NOT EXISTS child_chunks (
+    child_id TEXT PRIMARY KEY,
+    parent_id TEXT NOT NULL REFERENCES parent_sections(parent_id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL,
+    document_name TEXT NOT NULL,
+    page_number INTEGER NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    embedding VECTOR(384) NOT NULL,
+    search_tsv TSVECTOR,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
 
--- Backfill chunk indexes only for legacy rows where the column is NULL.
-WITH numbered AS (
-    SELECT id,
-           ROW_NUMBER() OVER (
-               PARTITION BY document_id
-               ORDER BY id
-           ) - 1 AS new_chunk_index
-    FROM document_chunks
-    WHERE chunk_index IS NULL
-)
-UPDATE document_chunks AS target
-SET chunk_index = numbered.new_chunk_index
-FROM numbered
-WHERE target.id = numbered.id;
+-- B-tree indexes for fast metadata filtering & parent lifting.
+CREATE INDEX IF NOT EXISTS idx_parent_sections_lookup
+    ON parent_sections (document_id, section_type, course_code, semester_code);
 
-ALTER TABLE document_chunks
-    ALTER COLUMN chunk_index SET NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_parent_sections_branch
+    ON parent_sections (branch);
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_document_chunks_document_chunk
-    ON document_chunks (document_id, chunk_index);
+CREATE INDEX IF NOT EXISTS idx_child_chunks_parent_id
+    ON child_chunks (parent_id);
 
-CREATE INDEX IF NOT EXISTS idx_document_chunks_document_id
-    ON document_chunks (document_id);
+CREATE INDEX IF NOT EXISTS idx_child_chunks_document_id
+    ON child_chunks (document_id);
+
+-- Full-text search index (PostgreSQL english tsvector).
+CREATE INDEX IF NOT EXISTS idx_child_chunks_search_tsv
+    ON child_chunks USING GIN (search_tsv);
+
+-- pgvector cosine similarity index (HNSW works cleanly on empty and populated tables).
+CREATE INDEX IF NOT EXISTS idx_child_chunks_embedding
+    ON child_chunks USING hnsw (embedding vector_cosine_ops);
 
 -- Registry for exact file fingerprints and document versions.
 CREATE TABLE IF NOT EXISTS ingested_documents (

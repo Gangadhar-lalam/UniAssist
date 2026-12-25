@@ -1,6 +1,7 @@
 
 import os
 import re
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import TypedDict, Annotated
@@ -75,8 +76,6 @@ class UniAssistState(TypedDict, total=False):
 
     retrieval_query: str
 
-    conversation_history: str
-
     retrieved_chunks: list[dict]
 
     answer: str
@@ -103,9 +102,14 @@ _ANAPHORA_RE = re.compile(
     r"it|its|it's|they|them|their|theirs|"
     r"this|that|these|those|"
     r"he|she|his|her|him|"
-    r"there|above|previous|earlier|mentioned|same|such|another|other|"
+    r"above|previous|earlier|mentioned|same|such|another|"
     r"former|latter|step\s+\d+|point\s+\d+"
     r")\b",
+    re.IGNORECASE,
+)
+
+_CORE_PRONOUN_RE = re.compile(
+    r"\b(?:it|its|it's|they|them|their|theirs|this|that|these|those)\b",
     re.IGNORECASE,
 )
 
@@ -200,13 +204,12 @@ def _needs_contextual_rewrite(question: str, previous_messages: list[BaseMessage
     if _CONTINUATION_START_RE.search(cleaned):
         return True
 
+    # Queries mentioning an explicit course code without core pronouns are self-contained.
+    if _COURSE_CODE_RE.search(cleaned) and not _CORE_PRONOUN_RE.search(cleaned):
+        return False
+
     if _ANAPHORA_RE.search(cleaned):
         return True
-
-    # Queries mentioning an explicit course code without pronouns/continuations
-    # are self-contained.
-    if _COURSE_CODE_RE.search(cleaned):
-        return False
 
     tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9&+.-]*", lowered)
     topic_tokens = [
@@ -280,6 +283,18 @@ def rewrite_followup_query(question: str, previous_messages: list[BaseMessage]) 
         return question
 
 
+def _find_latest_human_index(messages: list[BaseMessage]):
+    """Return the index of the most recent HumanMessage, or None if absent."""
+    return next(
+        (
+            idx
+            for idx in range(len(messages) - 1, -1, -1)
+            if isinstance(messages[idx], HumanMessage)
+        ),
+        None,
+    )
+
+
 # --------------------------------------------------
 # 4. Retrieve node
 # --------------------------------------------------
@@ -289,14 +304,7 @@ def retrieve_node(state: UniAssistState):
     messages = state.get("messages", [])
 
     # Locate the latest student question and preceding conversation messages
-    latest_human_index = next(
-        (
-            idx
-            for idx in range(len(messages) - 1, -1, -1)
-            if isinstance(messages[idx], HumanMessage)
-        ),
-        None,
-    )
+    latest_human_index = _find_latest_human_index(messages)
 
     if latest_human_index is None:
         raise ValueError("No student question found in graph state.")
@@ -322,7 +330,7 @@ def retrieve_node(state: UniAssistState):
 
     results = retrieve_context(
         question=retrieval_query,
-        top_k=16,
+        top_k=8,
     )
 
     print(f"[LangGraph] Retrieved {len(results)} chunks.")
@@ -335,7 +343,7 @@ def retrieve_node(state: UniAssistState):
 
 
 # --------------------------------------------------
-# 4. Generate node with conversational memory
+# 5. Generate node with conversational memory
 # --------------------------------------------------
 
 def generate_node(state: UniAssistState):
@@ -343,14 +351,7 @@ def generate_node(state: UniAssistState):
     messages = state.get("messages", [])
 
     # Locate the latest student question instead of assuming messages[-1]
-    latest_human_index = next(
-        (
-            idx
-            for idx in range(len(messages) - 1, -1, -1)
-            if isinstance(messages[idx], HumanMessage)
-        ),
-        None,
-    )
+    latest_human_index = _find_latest_human_index(messages)
 
     if latest_human_index is not None:
         previous_messages = messages[:latest_human_index]
@@ -389,20 +390,30 @@ def generate_node(state: UniAssistState):
     recent_messages = deduped_messages[-12:]
 
     history_parts = []
+    last_ai_idx = max(
+        (i for i, m in enumerate(recent_messages) if isinstance(m, AIMessage)),
+        default=-1,
+    )
 
-    for message in recent_messages:
+    for idx, message in enumerate(recent_messages):
 
         if isinstance(message, HumanMessage):
             role = "Student"
+            content = message.content
 
         elif isinstance(message, AIMessage):
             role = "UniAssist"
+            content = message.content
+            # Keep user messages and the most recent AI reply intact; cap older AI replies
+            # to cut Groq input token usage while preserving follow-up continuity.
+            if idx != last_ai_idx and len(content) > 500:
+                content = content[:500].rstrip() + "..."
 
         else:
             continue
 
         history_parts.append(
-            f"{role}: {message.content}"
+            f"{role}: {content}"
         )
     
     conversation_history = (
@@ -435,7 +446,7 @@ def generate_node(state: UniAssistState):
 
 
 # --------------------------------------------------
-# 5. Build LangGraph workflow
+# 6. Build LangGraph workflow
 # --------------------------------------------------
 
 def build_graph(checkpointer):
@@ -458,8 +469,30 @@ def build_graph(checkpointer):
 
 
 # --------------------------------------------------
-# 6. Run conversation with PostgreSQL persistence
+# 7. Run conversation with PostgreSQL persistence
 # --------------------------------------------------
+
+_checkpoint_setup_done = False
+_checkpoint_setup_lock = threading.Lock()
+
+
+def ensure_checkpoint_setup(checkpointer=None):
+    """Run PostgresSaver.setup() once per process instead of on every chat message."""
+    global _checkpoint_setup_done
+    if _checkpoint_setup_done:
+        return
+
+    with _checkpoint_setup_lock:
+        if _checkpoint_setup_done:
+            return
+        if checkpointer is not None:
+            checkpointer.setup()
+        else:
+            connection_string = get_checkpoint_connection_string()
+            with PostgresSaver.from_conn_string(connection_string) as cp:
+                cp.setup()
+        _checkpoint_setup_done = True
+
 
 def run_chat(question: str, thread_id: str, callbacks=None):
 
@@ -475,7 +508,7 @@ def run_chat(question: str, thread_id: str, callbacks=None):
         connection_string
     ) as checkpointer:
 
-        checkpointer.setup()
+        ensure_checkpoint_setup(checkpointer)
 
         graph = build_graph(checkpointer)
 

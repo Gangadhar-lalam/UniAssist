@@ -1,96 +1,149 @@
-from database.connection import get_connection
-from pgvector.psycopg import register_vector
+"""PostgreSQL Parent-Child vector + FTS storage helpers for UniAssist."""
+
+import math
+import re
+
 from pgvector import Vector
-from psycopg.types.json import Jsonb
+from pgvector.psycopg import register_vector
+
+from database.connection import get_connection
 
 
-def _prepare_record(chunk, document_id, document_name, index):
-    embedding = chunk["embedding"]
+def _normalize_code(text: str | None) -> str:
+    return re.sub(r"\s+", "", text or "").upper()
+
+
+def _validate_embedding(embedding, label: str = "embedding"):
     if len(embedding) != 384:
-        raise ValueError(
-            f"Chunk {index} has {len(embedding)} dimensions, expected 384."
-        )
-
-    page_number = chunk.get("page_number")
-    page_numbers = chunk.get("page_numbers")
-    if page_numbers is None and page_number is not None:
-        page_numbers = [page_number]
-
-    metadata = {
-        key: value
-        for key, value in chunk.items()
-        if key not in {
-            "content", "embedding", "page_number",
-            "page_numbers", "chunk_type"
-        }
-    }
-
-    return (
-        document_id,
-        document_name,
-        index,
-        page_number,
-        page_numbers,
-        chunk.get("chunk_type", "normal_text"),
-        chunk["content"],
-        Vector(embedding),
-        Jsonb(metadata),
-    )
+        raise ValueError(f"Expected 384-dim {label}, got {len(embedding)}.")
 
 
-def insert_chunks(chunks, document_id, document_name, batch_size=50):
-    """Insert/upsert chunks using the existing document_id + chunk_index key."""
-    if not chunks:
-        print("No chunks to insert.")
-        return 0
+def replace_document_parent_child(
+    parents: list[dict],
+    children: list[dict],
+    document_id: str,
+    document_name: str,
+    source_path: str,
+    file_hash: str,
+    version: int,
+    batch_size: int = 100,
+) -> tuple[int, int]:
+    """Atomically replace one document's parent_sections, child_chunks, and registry row."""
+    if not parents or not children:
+        raise ValueError("Refusing to replace a document with zero parents or children.")
 
-    inserted_count = 0
     with get_connection() as conn:
         register_vector(conn)
-        with conn.cursor() as cur:
-            for start in range(0, len(chunks), batch_size):
-                batch = chunks[start:start + batch_size]
-                records = [
-                    _prepare_record(chunk, document_id, document_name, index)
-                    for index, chunk in enumerate(batch, start=start)
+        with conn.transaction():
+            with conn.cursor() as cur:
+                # Cascades automatically delete child_chunks linked to this document's parents.
+                cur.execute(
+                    "DELETE FROM parent_sections WHERE document_id = %s;",
+                    (document_id,),
+                )
+                cur.execute(
+                    "DELETE FROM child_chunks WHERE document_id = %s;",
+                    (document_id,),
+                )
+
+                parent_records = [
+                    (
+                        p["parent_id"],
+                        document_id,
+                        document_name,
+                        p.get("branch"),
+                        p["section_type"],
+                        p.get("course_code"),
+                        p.get("course_title"),
+                        p.get("semester_code"),
+                        int(p["page_start"]),
+                        int(p["page_end"]),
+                        p.get("title"),
+                        p["content"],
+                        int(p["token_count"]),
+                    )
+                    for p in parents
                 ]
                 cur.executemany(
                     """
-                    INSERT INTO document_chunks (
-                        document_id, document_name, chunk_index,
-                        page_number, page_numbers, chunk_type,
-                        content, embedding, metadata
+                    INSERT INTO parent_sections (
+                        parent_id, document_id, document_name, branch,
+                        section_type, course_code, course_title, semester_code,
+                        page_start, page_end, title, content, token_count
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (document_id, chunk_index)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                    """,
+                    parent_records,
+                )
+
+                for start in range(0, len(children), batch_size):
+                    batch = children[start:start + batch_size]
+                    child_records = []
+                    for c in batch:
+                        _validate_embedding(c["embedding"], c["child_id"])
+                        child_records.append((
+                            c["child_id"],
+                            c["parent_id"],
+                            document_id,
+                            document_name,
+                            int(c["page_number"]),
+                            int(c["chunk_index"]),
+                            c["content"],
+                            Vector(c["embedding"]),
+                            c["content"],  # fed to to_tsvector('english', %s)
+                        ))
+                    cur.executemany(
+                        """
+                        INSERT INTO child_chunks (
+                            child_id, parent_id, document_id, document_name,
+                            page_number, chunk_index, content, embedding, search_tsv
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, to_tsvector('english', %s));
+                        """,
+                        child_records,
+                    )
+
+                cur.execute(
+                    """
+                    INSERT INTO ingested_documents (
+                        document_id, document_name, source_path,
+                        file_hash, version, status, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, 'active', CURRENT_TIMESTAMP)
+                    ON CONFLICT (document_id)
                     DO UPDATE SET
                         document_name = EXCLUDED.document_name,
-                        page_number = EXCLUDED.page_number,
-                        page_numbers = EXCLUDED.page_numbers,
-                        chunk_type = EXCLUDED.chunk_type,
-                        content = EXCLUDED.content,
-                        embedding = EXCLUDED.embedding,
-                        metadata = EXCLUDED.metadata;
+                        source_path = EXCLUDED.source_path,
+                        file_hash = EXCLUDED.file_hash,
+                        version = EXCLUDED.version,
+                        status = 'active',
+                        updated_at = CURRENT_TIMESTAMP;
                     """,
-                    records,
+                    (document_id, document_name, source_path, file_hash, version),
                 )
-                inserted_count += len(records)
 
-    print(f"Successfully stored {inserted_count} chunks.")
-    return inserted_count
+    return len(parents), len(children)
 
 
-def document_has_chunks(document_id):
+def delete_document(document_id: str) -> int:
+    """Delete a document's parent sections (and cascaded child chunks)."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM parent_sections WHERE document_id = %s;", (document_id,))
+            return cur.rowcount
+
+
+def document_has_chunks(document_id: str) -> bool:
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT EXISTS (SELECT 1 FROM document_chunks WHERE document_id = %s);",
+                "SELECT EXISTS (SELECT 1 FROM child_chunks WHERE document_id = %s);",
                 (document_id,),
             )
-            return cur.fetchone()[0]
+            return bool(cur.fetchone()[0])
 
 
-def get_document_record(document_id):
+def get_document_record(document_id: str):
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -103,16 +156,13 @@ def get_document_record(document_id):
                 (document_id,),
             )
             row = cur.fetchone()
-
     if row is None:
         return None
-
-    keys = ("document_id", "document_name", "source_path",
-            "file_hash", "version", "status")
+    keys = ("document_id", "document_name", "source_path", "file_hash", "version", "status")
     return dict(zip(keys, row))
 
 
-def find_document_by_hash(file_hash):
+def find_document_by_hash(file_hash: str):
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -125,60 +175,37 @@ def find_document_by_hash(file_hash):
                 (file_hash,),
             )
             row = cur.fetchone()
-
     if row is None:
         return None
-
-    keys = ("document_id", "document_name", "source_path",
-            "file_hash", "version", "status")
+    keys = ("document_id", "document_name", "source_path", "file_hash", "version", "status")
     return dict(zip(keys, row))
 
 
-def register_existing_document(document_id, document_name, source_path, file_hash):
-    """
-    One-time baseline registration for documents already present in
-    document_chunks. Does not re-embed or modify existing chunks.
-    """
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO ingested_documents (
-                    document_id, document_name, source_path,
-                    file_hash, version, status
-                )
-                VALUES (%s, %s, %s, %s, 1, 'active')
-                ON CONFLICT (document_id) DO NOTHING;
-                """,
-                (document_id, document_name, source_path, file_hash),
-            )
-
-
-def get_document_text(document_id):
+def get_document_text(document_id: str) -> list[str]:
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT content
-                FROM document_chunks
+                FROM parent_sections
                 WHERE document_id = %s
-                ORDER BY chunk_index;
+                ORDER BY page_start, parent_id;
                 """,
                 (document_id,),
             )
             return [row[0] for row in cur.fetchall()]
 
 
-def get_all_document_texts(exclude_document_id=None):
+def get_all_document_texts(exclude_document_id: str | None = None) -> dict:
     with get_connection() as conn:
         with conn.cursor() as cur:
             if exclude_document_id:
                 cur.execute(
                     """
                     SELECT document_id, document_name, content
-                    FROM document_chunks
+                    FROM parent_sections
                     WHERE document_id <> %s
-                    ORDER BY document_id, chunk_index;
+                    ORDER BY document_id, page_start, parent_id;
                     """,
                     (exclude_document_id,),
                 )
@@ -186,162 +213,77 @@ def get_all_document_texts(exclude_document_id=None):
                 cur.execute(
                     """
                     SELECT document_id, document_name, content
-                    FROM document_chunks
-                    ORDER BY document_id, chunk_index;
+                    FROM parent_sections
+                    ORDER BY document_id, page_start, parent_id;
                     """
                 )
             rows = cur.fetchall()
 
-    grouped = {}
-    for document_id, document_name, content in rows:
-        entry = grouped.setdefault(
-            document_id, {"document_name": document_name, "chunks": []}
-        )
+    grouped: dict = {}
+    for doc_id, doc_name, content in rows:
+        entry = grouped.setdefault(doc_id, {"document_name": doc_name, "chunks": []})
         entry["chunks"].append(content)
-
     return {
-        doc_id: {
-            "document_name": value["document_name"],
-            "text": "\n".join(value["chunks"]),
-        }
-        for doc_id, value in grouped.items()
+        doc_id: {"document_name": v["document_name"], "text": "\n".join(v["chunks"])}
+        for doc_id, v in grouped.items()
     }
 
 
-def replace_document_chunks(
-    chunks, document_id, document_name, source_path, file_hash, version
-):
-    """
-    Atomically replace all chunks for one document and update its registry
-    record. Existing chunks are not deleted unless this function is called
-    after the caller has explicitly approved the update.
-    """
-    if not chunks:
-        raise ValueError("Refusing to replace a document with zero chunks.")
+def search_child_vectors(
+    query_embedding,
+    top_k: int = 30,
+    document_id: str | None = None,
+    branch: str | None = None,
+) -> list[dict]:
+    """Cosine similarity search over child_chunks with optional doc/branch scoping."""
+    _validate_embedding(query_embedding, "query embedding")
+    where_parts = []
+    params: list = [Vector(query_embedding)]
+    if document_id:
+        where_parts.append("c.document_id = %s")
+        params.append(document_id)
+    if branch:
+        where_parts.append("p.branch = %s")
+        params.append(branch)
+    where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+    params.extend([Vector(query_embedding), top_k])
 
     with get_connection() as conn:
         register_vector(conn)
         with conn.cursor() as cur:
             cur.execute(
-                "DELETE FROM document_chunks WHERE document_id = %s;",
-                (document_id,),
-            )
-
-            records = [
-                _prepare_record(chunk, document_id, document_name, index)
-                for index, chunk in enumerate(chunks)
-            ]
-
-            cur.executemany(
-                """
-                INSERT INTO document_chunks (
-                    document_id, document_name, chunk_index,
-                    page_number, page_numbers, chunk_type,
-                    content, embedding, metadata
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s);
+                f"""
+                SELECT c.child_id, c.parent_id, c.document_id, c.document_name,
+                       c.page_number, c.chunk_index, c.content,
+                       p.branch, p.section_type, p.course_code, p.course_title,
+                       p.semester_code, p.page_start, p.page_end, p.title,
+                       1 - (c.embedding <=> %s) AS similarity
+                FROM child_chunks c
+                JOIN parent_sections p ON p.parent_id = c.parent_id
+                {where_sql}
+                ORDER BY c.embedding <=> %s
+                LIMIT %s;
                 """,
-                records,
+                tuple(params),
             )
-
-            cur.execute(
-                """
-                INSERT INTO ingested_documents (
-                    document_id, document_name, source_path,
-                    file_hash, version, status, updated_at
-                )
-                VALUES (%s, %s, %s, %s, %s, 'active', CURRENT_TIMESTAMP)
-                ON CONFLICT (document_id)
-                DO UPDATE SET
-                    document_name = EXCLUDED.document_name,
-                    source_path = EXCLUDED.source_path,
-                    file_hash = EXCLUDED.file_hash,
-                    version = EXCLUDED.version,
-                    status = 'active',
-                    updated_at = CURRENT_TIMESTAMP;
-                """,
-                (document_id, document_name, source_path, file_hash, version),
-            )
-
-    return len(chunks)
+            cols = [d.name for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
-def delete_document_chunks(document_id):
-    """Delete all vector chunks for a document."""
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "DELETE FROM document_chunks WHERE document_id = %s;",
-                (document_id,),
-            )
-            deleted_count = cur.rowcount
-
-    print(f"Deleted {deleted_count} chunks for {document_id}.")
-    return deleted_count
-
-
-def search_similar_chunks(query_embedding, top_k=5, document_id=None):
-    """Retrieve relevant chunks using cosine similarity."""
-    if len(query_embedding) != 384:
-        raise ValueError("Query embedding must have 384 dimensions.")
-
-    with get_connection() as conn:
-        register_vector(conn)
-        with conn.cursor() as cur:
-            if document_id:
-                cur.execute(
-                    """
-                    SELECT id, document_id, document_name, chunk_index,
-                           page_number, page_numbers, chunk_type,
-                           content, metadata,
-                           1 - (embedding <=> %s) AS similarity
-                    FROM document_chunks
-                    WHERE document_id = %s
-                    ORDER BY embedding <=> %s
-                    LIMIT %s;
-                    """,
-                    (Vector(query_embedding), document_id,
-                     Vector(query_embedding), top_k),
-                )
-            else:
-                cur.execute(
-                    """
-                    SELECT id, document_id, document_name, chunk_index,
-                           page_number, page_numbers, chunk_type,
-                           content, metadata,
-                           1 - (embedding <=> %s) AS similarity
-                    FROM document_chunks
-                    ORDER BY embedding <=> %s
-                    LIMIT %s;
-                    """,
-                    (Vector(query_embedding), Vector(query_embedding), top_k),
-                )
-
-            columns = [desc.name for desc in cur.description]
-            return [dict(zip(columns, row)) for row in cur.fetchall()]
-
-
-
-
-
-def search_keyword_chunks(search_terms, limit=15, document_id=None):
-    """Find chunks using PostgreSQL full-text search (with IDF weighting) plus exact code matching.
-
-    Falls back gracefully to case-insensitive matching for course codes/numeric tokens.
-    """
-    import math
-    import re
-
-    terms = []
-    seen = set()
+def search_child_fts(
+    search_terms: list[str],
+    limit: int = 30,
+    document_id: str | None = None,
+    branch: str | None = None,
+) -> list[dict]:
+    """Hybrid PostgreSQL FTS (search_tsv + IDF weighting) and exact code search on child_chunks."""
+    terms, seen = [], set()
     for term in search_terms or []:
         cleaned = str(term).strip()
         if not cleaned:
             continue
         has_digit = any(ch.isdigit() for ch in cleaned)
-        if not has_digit and len(cleaned) < 3:
-            continue
-        if has_digit and len(cleaned) < 2:
+        if (not has_digit and len(cleaned) < 2) or (has_digit and len(cleaned) < 2):
             continue
         key = cleaned.lower()
         if key not in seen:
@@ -351,43 +293,48 @@ def search_keyword_chunks(search_terms, limit=15, document_id=None):
     if not terms:
         return []
 
-    code_terms = []
-    text_terms = []
+    code_terms, text_terms = [], []
     for term in terms:
         if any(ch.isdigit() for ch in term) or "%" in term:
             code_terms.append(term)
         else:
-            normalized = re.sub(r"[-/]+", " ", term).strip()
-            if normalized:
-                text_terms.append(normalized)
-
+            norm = re.sub(r"[-/]+", " ", term).strip()
+            if norm:
+                text_terms.append(norm)
     if not code_terms and not text_terms:
         return []
 
+    scope_parts, scope_params = [], []
+    if document_id:
+        scope_parts.append("c.document_id = %s")
+        scope_params.append(document_id)
+    if branch:
+        scope_parts.append("p.branch = %s")
+        scope_params.append(branch)
+    scope_sql = " AND ".join(scope_parts)
+
     with get_connection() as conn:
         with conn.cursor() as cur:
-            # 1. Measure corpus size and per-term document frequency in one pass
-            #    so rare topic terms (e.g. "attendance", "malpractice") outweigh
-            #    common words (e.g. "examination", "student", "course").
-            df_exprs = []
-            df_params = []
+            df_exprs, df_params = [], []
             for term in text_terms:
-                df_exprs.append(
-                    "COUNT(*) FILTER (WHERE to_tsvector('english', content) @@ plainto_tsquery('english', %s))"
-                )
+                df_exprs.append("COUNT(*) FILTER (WHERE c.search_tsv @@ plainto_tsquery('english', %s))")
                 df_params.append(term)
             for term in code_terms:
+                compact = _normalize_code(term)
                 df_exprs.append(
-                    "COUNT(*) FILTER (WHERE content ILIKE %s OR REPLACE(content, ' ', '') ILIKE %s)"
+                    "COUNT(*) FILTER (WHERE c.content ILIKE %s OR REPLACE(UPPER(c.content), ' ', '') LIKE %s)"
                 )
-                df_params.extend([f"%{term}%", f"%{term.replace(' ', '')}%"])
+                df_params.extend([f"%{term}%", f"%{compact}%"])
 
-            where_doc = "WHERE document_id = %s" if document_id else ""
-            doc_params = [document_id] if document_id else []
-
+            where_df = f"WHERE {scope_sql}" if scope_sql else ""
             cur.execute(
-                f"SELECT COUNT(*), {', '.join(df_exprs)} FROM document_chunks {where_doc};",
-                tuple(df_params + doc_params),
+                f"""
+                SELECT COUNT(*), {', '.join(df_exprs)}
+                FROM child_chunks c
+                JOIN parent_sections p ON p.parent_id = c.parent_id
+                {where_df};
+                """,
+                tuple(df_params + scope_params),
             )
             stats = cur.fetchone()
             total_docs = stats[0] or 1
@@ -395,106 +342,143 @@ def search_keyword_chunks(search_terms, limit=15, document_id=None):
 
             weighted_terms = []
             for idx, term in enumerate(text_terms):
-                df = raw_dfs[idx]
-                if df > 0:
-                    idf = math.log((total_docs + 1.0) / (df + 1.0)) + 1.0
+                if raw_dfs[idx] > 0:
+                    idf = math.log((total_docs + 1.0) / (raw_dfs[idx] + 1.0)) + 1.0
                     weighted_terms.append(("text", term, idf))
-
             offset = len(text_terms)
             for idx, term in enumerate(code_terms):
-                df = raw_dfs[offset + idx]
-                if df > 0:
-                    # Exact codes/percentages get a modest specificity bonus.
-                    idf = math.log((total_docs + 1.0) / (df + 1.0)) + 1.5
+                if raw_dfs[offset + idx] > 0:
+                    idf = math.log((total_docs + 1.0) / (raw_dfs[offset + idx] + 1.0)) + 1.5
                     weighted_terms.append(("code", term, idf))
 
             if not weighted_terms:
                 return []
 
-            # 2. Score matching chunks using IDF-weighted distinct term matches
-            #    plus PostgreSQL ts_rank_cd density/proximity score (norm=32).
-            match_conditions = []
-            cond_params = []
-            idf_score_parts = []
-            idf_params = []
-            matched_count_parts = []
-            count_params = []
-            rank_parts = []
-            rank_params = []
-
+            match_conds, cond_params = [], []
+            idf_parts, idf_params = [], []
+            rank_parts, rank_params = [], []
             for kind, term, idf in weighted_terms:
                 if kind == "text":
-                    cond = "to_tsvector('english', content) @@ plainto_tsquery('english', %s)"
-                    match_conditions.append(cond)
+                    cond = "c.search_tsv @@ plainto_tsquery('english', %s)"
+                    match_conds.append(cond)
                     cond_params.append(term)
-
-                    idf_score_parts.append(f"CASE WHEN {cond} THEN %s ELSE 0.0 END")
+                    idf_parts.append(f"CASE WHEN {cond} THEN %s ELSE 0.0 END")
                     idf_params.extend([term, idf])
-
-                    matched_count_parts.append(f"CASE WHEN {cond} THEN 1 ELSE 0 END")
-                    count_params.append(term)
-
-                    rank_parts.append(
-                        "ts_rank_cd(to_tsvector('english', content), plainto_tsquery('english', %s), 32) * %s"
-                    )
+                    rank_parts.append("ts_rank_cd(c.search_tsv, plainto_tsquery('english', %s), 32) * %s")
                     rank_params.extend([term, idf])
                 else:
                     pat = f"%{term}%"
-                    pat_nospace = f"%{term.replace(' ', '')}%"
-                    cond = "(content ILIKE %s OR REPLACE(content, ' ', '') ILIKE %s)"
-                    match_conditions.append(cond)
-                    cond_params.extend([pat, pat_nospace])
+                    pat_compact = f"%{_normalize_code(term)}%"
+                    cond = "(c.content ILIKE %s OR REPLACE(UPPER(c.content), ' ', '') LIKE %s)"
+                    match_conds.append(cond)
+                    cond_params.extend([pat, pat_compact])
+                    idf_parts.append(f"CASE WHEN {cond} THEN %s ELSE 0.0 END")
+                    idf_params.extend([pat, pat_compact, idf])
 
-                    idf_score_parts.append(f"CASE WHEN {cond} THEN %s ELSE 0.0 END")
-                    idf_params.extend([pat, pat_nospace, idf])
-
-                    matched_count_parts.append(f"CASE WHEN {cond} THEN 1 ELSE 0 END")
-                    count_params.extend([pat, pat_nospace])
-
-            # Small tie-breaker boost for matching query terms in document_name
-            # ONLY when the chunk content already matched at least one term.
-            doc_name_parts = []
-            doc_name_params = []
-            for kind, term, _idf in weighted_terms:
-                doc_name_parts.append("CASE WHEN document_name ILIKE %s THEN 0.25 ELSE 0.0 END")
-                doc_name_params.append(f"%{term.replace(' ', '%')}%")
-
-            where_match = "(" + " OR ".join(match_conditions) + ")"
-            if document_id:
-                where_match = f"document_id = %s AND {where_match}"
-                filter_params = [document_id] + cond_params
+            where_match = "(" + " OR ".join(match_conds) + ")"
+            if scope_sql:
+                where_match = f"{scope_sql} AND {where_match}"
+                filter_params = scope_params + cond_params
             else:
                 filter_params = cond_params
 
-            idf_expr = " + ".join(idf_score_parts)
-            matched_expr = " + ".join(matched_count_parts)
+            idf_expr = " + ".join(idf_parts)
             rank_expr = " + ".join(rank_parts) if rank_parts else "0.0"
-            doc_name_expr = " + ".join(doc_name_parts) if doc_name_parts else "0.0"
 
-            query = f"""
+            cur.execute(
+                f"""
                 WITH matched AS (
-                    SELECT id, document_id, document_name, chunk_index,
-                           page_number, page_numbers, chunk_type,
-                           content, metadata,
+                    SELECT c.child_id, c.parent_id, c.document_id, c.document_name,
+                           c.page_number, c.chunk_index, c.content,
+                           p.branch, p.section_type, p.course_code, p.course_title,
+                           p.semester_code, p.page_start, p.page_end, p.title,
                            ({idf_expr}) AS idf_score,
-                           ({matched_expr}) AS matched_terms,
-                           ({rank_expr}) AS ts_score,
-                           ({doc_name_expr}) AS doc_name_boost
-                    FROM document_chunks
+                           ({rank_expr}) AS ts_score
+                    FROM child_chunks c
+                    JOIN parent_sections p ON p.parent_id = c.parent_id
                     WHERE {where_match}
                 )
-                SELECT id, document_id, document_name, chunk_index,
-                       page_number, page_numbers, chunk_type,
-                       content, metadata,
-                       ROUND((idf_score + ts_score + doc_name_boost)::numeric, 4)::double precision AS keyword_score,
-                       matched_terms
+                SELECT child_id, parent_id, document_id, document_name,
+                       page_number, chunk_index, content,
+                       branch, section_type, course_code, course_title,
+                       semester_code, page_start, page_end, title,
+                       ROUND((idf_score + ts_score)::numeric, 4)::double precision AS keyword_score
                 FROM matched
-                ORDER BY keyword_score DESC, matched_terms DESC, ts_score DESC, id
+                ORDER BY keyword_score DESC, ts_score DESC, child_id
                 LIMIT %s;
-            """
-            params = tuple(
-                idf_params + count_params + rank_params + doc_name_params + filter_params + [limit]
+                """,
+                tuple(idf_params + rank_params + filter_params + [limit]),
             )
-            cur.execute(query, params)
-            columns = [desc.name for desc in cur.description]
-            return [dict(zip(columns, row)) for row in cur.fetchall()]
+            cols = [d.name for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def fetch_parents_by_ids(parent_ids: list[str]) -> list[dict]:
+    """Fetch complete parent_sections preserving the supplied ID order."""
+    if not parent_ids:
+        return []
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT parent_id, document_id, document_name, branch,
+                       section_type, course_code, course_title, semester_code,
+                       page_start, page_end, title, content, token_count
+                FROM parent_sections
+                WHERE parent_id = ANY(%s);
+                """,
+                (parent_ids,),
+            )
+            cols = [d.name for d in cur.description]
+            by_id = {row[0]: dict(zip(cols, row)) for row in cur.fetchall()}
+    return [by_id[pid] for pid in parent_ids if pid in by_id]
+
+
+def fetch_parents_by_metadata(
+    document_id: str | None = None,
+    branch: str | None = None,
+    section_types: list[str] | None = None,
+    course_code: str | None = None,
+    semester_code: str | None = None,
+    order_desc: bool = False,
+    limit: int = 10,
+) -> list[dict]:
+    """Direct metadata lookup over parent_sections."""
+    clauses, params = [], []
+    if document_id:
+        clauses.append("document_id = %s")
+        params.append(document_id)
+    if branch:
+        clauses.append("branch = %s")
+        params.append(branch)
+    if section_types:
+        clauses.append("section_type = ANY(%s)")
+        params.append(section_types)
+    if course_code:
+        norm = _normalize_code(course_code)
+        clauses.append("REGEXP_REPLACE(UPPER(COALESCE(course_code, '')), '\\s+', '', 'g') = %s")
+        params.append(norm)
+    if semester_code:
+        clauses.append("semester_code = %s")
+        params.append(semester_code.upper())
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    direction = "DESC" if order_desc else "ASC"
+    params.append(limit)
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT parent_id, document_id, document_name, branch,
+                       section_type, course_code, course_title, semester_code,
+                       page_start, page_end, title, content, token_count
+                FROM parent_sections
+                {where_sql}
+                ORDER BY page_end {direction}, page_start {direction}, parent_id {direction}
+                LIMIT %s;
+                """,
+                tuple(params),
+            )
+            cols = [d.name for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]

@@ -1,5 +1,6 @@
 import queue
 import threading
+from contextlib import asynccontextmanager
 
 from fastapi.responses import StreamingResponse
 from langchain_core.callbacks import BaseCallbackHandler
@@ -10,17 +11,27 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from rag.graph import run_chat, get_checkpoint_connection_string
+from rag.graph import run_chat, get_checkpoint_connection_string, ensure_checkpoint_setup
 from langgraph.checkpoint.postgres import PostgresSaver
 
 # --------------------------------------------------
 # 1. Initialize FastAPI
 # --------------------------------------------------
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        ensure_checkpoint_setup()
+    except Exception as error:
+        print(f"Checkpoint setup deferred (will retry on first request): {error}")
+    yield
+
+
 app = FastAPI(
     title="UniAssist API",
     description="API for the RGUKT Srikakulam University Assistant",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 

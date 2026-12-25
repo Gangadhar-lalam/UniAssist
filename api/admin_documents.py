@@ -95,16 +95,14 @@ def list_documents(_=Depends(require_admin)):
 
 @router.post("/documents/upload")
 def upload_document(file: UploadFile = File(...), _=Depends(require_admin)):
-    # Load PDF and ingestion libraries only when an admin uploads a document.
-    from docling.document_converter import DocumentConverter
     from database.vector_store import (
         find_document_by_hash, get_all_document_texts, get_document_record,
         get_document_text,
     )
-    from ingestion.chunker import chunk_document
     from ingestion.document_loader import (
         RAW_DOCUMENTS_DIR, calculate_file_hash, generate_document_id,
     )
+    from ingestion.parent_child_loader import parse_pdf_to_parent_child
 
     filename = _safe_filename(file.filename)
     STAGING_DIR.mkdir(parents=True, exist_ok=True)
@@ -141,19 +139,12 @@ def upload_document(file: UploadFile = File(...), _=Depends(require_admin)):
         document_id = generate_document_id(target_path)
         current = get_document_record(document_id)
 
-        converter = DocumentConverter()
-        converted = converter.convert(str(staged_pdf))
-        loaded = {
-            "document_id": document_id,
-            "document_name": filename,
-            "source_path": str(target_path.resolve()),
-            "file_hash": file_hash,
-            "document": converted.document,
-        }
-        chunks = chunk_document(loaded)
-        if not chunks:
+        parents, children, _meta = parse_pdf_to_parent_child(
+            staged_pdf, document_id=document_id, document_name=filename
+        )
+        if not parents or not children:
             raise HTTPException(status_code=422, detail="No usable text or tables could be extracted from this PDF.")
-        new_text = "\n".join(chunk["content"] for chunk in chunks)
+        new_text = "\n".join(p["content"] for p in parents)
 
         pending = {
             "pending_id": pending_id,
@@ -161,7 +152,8 @@ def upload_document(file: UploadFile = File(...), _=Depends(require_admin)):
             "file_hash": file_hash,
             "document_id": document_id,
             "target_path": str(target_path.resolve()),
-            "chunk_count": len(chunks),
+            "chunk_count": len(children),
+            "parent_count": len(parents),
             "created_at": datetime.now(timezone.utc).isoformat(),
             "decision": "new",
             "version": 1,
@@ -180,7 +172,7 @@ def upload_document(file: UploadFile = File(...), _=Depends(require_admin)):
             })
             message = (
                 f"Possible update to {current['document_name']} (version {current['version']}). "
-                f"Text similarity: {similarity:.1%}. Approve to replace its indexed chunks."
+                f"Text similarity: {similarity:.1%}. Approve to replace its indexed sections."
             )
         else:
             existing = get_all_document_texts()
@@ -205,14 +197,8 @@ def upload_document(file: UploadFile = File(...), _=Depends(require_admin)):
             else:
                 message = "New PDF parsed successfully. Approve to generate embeddings and add it to the knowledge base."
 
-        (pending_folder / "metadata.json").write_text(
-            json.dumps(pending, indent=2), encoding="utf-8"
-        )
-        return {
-            "status": "pending_approval",
-            "pending": pending,
-            "message": message,
-        }
+        (pending_folder / "metadata.json").write_text(json.dumps(pending, indent=2), encoding="utf-8")
+        return {"status": "pending_approval", "pending": pending, "message": message}
 
     except HTTPException:
         shutil.rmtree(pending_folder, ignore_errors=True)
@@ -227,11 +213,9 @@ def upload_document(file: UploadFile = File(...), _=Depends(require_admin)):
 
 @router.post("/documents/{pending_id}/approve")
 def approve_document(pending_id: str, _=Depends(require_admin)):
-    # Heavy PDF parsing and embedding packages are loaded only on approval.
-    from docling.document_converter import DocumentConverter
-    from database.vector_store import replace_document_chunks
-    from ingestion.chunker import chunk_document
+    from database.vector_store import replace_document_parent_child
     from ingestion.embedding_generator import embed_chunks
+    from ingestion.parent_child_loader import parse_pdf_to_parent_child
 
     folder, staged_pdf, pending = _read_pending(pending_id)
     target_path = Path(pending["target_path"])
@@ -240,20 +224,14 @@ def approve_document(pending_id: str, _=Depends(require_admin)):
     had_previous = target_path.exists()
 
     try:
-        # Re-run parsing at approval time so no untrusted serialized chunks are used.
-        converter = DocumentConverter()
-        converted = converter.convert(str(staged_pdf))
-        loaded = {
-            "document_id": pending["document_id"],
-            "document_name": pending["filename"],
-            "source_path": str(target_path.resolve()),
-            "file_hash": pending["file_hash"],
-            "document": converted.document,
-        }
-        chunks = chunk_document(loaded)
-        if not chunks:
-            raise ValueError("No chunks were produced during approval processing.")
-        embedded = embed_chunks(chunks, batch_size=32, show_progress_bar=True)
+        parents, children, _meta = parse_pdf_to_parent_child(
+            staged_pdf,
+            document_id=pending["document_id"],
+            document_name=pending["filename"],
+        )
+        if not parents or not children:
+            raise ValueError("No parent/child chunks were produced during approval processing.")
+        embedded_children = embed_chunks(children, batch_size=64, show_progress_bar=False)
 
         if had_previous:
             shutil.copy2(target_path, backup_path)
@@ -261,8 +239,9 @@ def approve_document(pending_id: str, _=Depends(require_admin)):
         shutil.copy2(staged_pdf, approved_copy)
         os.replace(approved_copy, target_path)
         try:
-            stored = replace_document_chunks(
-                chunks=embedded,
+            p_count, c_count = replace_document_parent_child(
+                parents=parents,
+                children=embedded_children,
                 document_id=pending["document_id"],
                 document_name=pending["filename"],
                 source_path=str(target_path.resolve()),
@@ -282,7 +261,8 @@ def approve_document(pending_id: str, _=Depends(require_admin)):
             "message": f"{pending['filename']} was added to the knowledge base.",
             "document_id": pending["document_id"],
             "version": pending["version"],
-            "chunks_stored": stored,
+            "parents_stored": p_count,
+            "chunks_stored": c_count,
         }
     except HTTPException:
         raise
