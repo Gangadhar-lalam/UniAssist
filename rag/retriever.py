@@ -444,7 +444,7 @@ def retrieve_context(question: str, top_k: int = 8, document_id: str | None = No
                 reverse=True,
             )
             candidates = non_toc + [c for c in candidates if c not in non_toc]
-
+    
     ordered_parent_ids = []
     meta_by_pid = {}
     suppress_meta = (scoped_doc_id is None) and (not _META_DOC_CUE_RE.search(norm_q))
@@ -455,7 +455,7 @@ def retrieve_context(question: str, top_k: int = 8, document_id: str | None = No
         if pid not in meta_by_pid:
             ordered_parent_ids.append(pid)
             meta_by_pid[pid] = c
-
+    
     if not ordered_parent_ids:
         for c in candidates:
             pid = c["parent_id"]
@@ -473,7 +473,7 @@ def retrieve_context(question: str, top_k: int = 8, document_id: str | None = No
         )
         for p in parents
     ]
-
+    
     # Single primary parent when a single course is requested without comparison words.
     if results and not is_comparison and results[0].get("section_type") in ("course", "lab"):
         if is_full_syllabus or (

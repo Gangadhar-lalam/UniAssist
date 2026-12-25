@@ -77,7 +77,7 @@ class UniAssistState(TypedDict, total=False):
     retrieval_query: str
 
     retrieved_chunks: list[dict]
-
+    
     answer: str
 
     sources: list[dict]
@@ -363,7 +363,7 @@ def generate_node(state: UniAssistState):
     question = state.get("question") or fallback_question
 
     retrieved_chunks = state.get("retrieved_chunks", [])
-
+    
     # Collapse consecutive duplicate HumanMessages while preserving order and AI messages
     deduped_messages = []
     last_human_key = None
@@ -388,7 +388,7 @@ def generate_node(state: UniAssistState):
 
     # Use the most recent 12 previous messages after deduplication
     recent_messages = deduped_messages[-12:]
-
+    
     history_parts = []
     last_ai_idx = max(
         (i for i, m in enumerate(recent_messages) if isinstance(m, AIMessage)),
@@ -396,7 +396,7 @@ def generate_node(state: UniAssistState):
     )
 
     for idx, message in enumerate(recent_messages):
-
+    
         if isinstance(message, HumanMessage):
             role = "Student"
             content = message.content
@@ -431,7 +431,7 @@ def generate_node(state: UniAssistState):
         retrieved_results=retrieved_chunks,
         conversation_history=conversation_history,
     )
-
+    
     answer = result["answer"]
 
     sources = result.get("sources", [])
@@ -443,7 +443,7 @@ def generate_node(state: UniAssistState):
             AIMessage(content=answer)
         ],
     }
-
+    
 
 # --------------------------------------------------
 # 6. Build LangGraph workflow

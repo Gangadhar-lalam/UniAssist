@@ -1,5 +1,5 @@
 -- UniAssist Parent-Child RAG schema.
--- Drops legacy document_chunks and installs parent_sections + child_chunks.
+-- installs parent_sections + child_chunks.
 
 
 CREATE TABLE IF NOT EXISTS parent_sections (

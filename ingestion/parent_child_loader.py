@@ -504,7 +504,7 @@ def _segment_bos_pdf(pdf_path: Path, document_id: str, document_name: str, branc
     # Track latest semester banner text (e.g. "ENGINEERING SECOND YEAR: SEMESTER-2")
     # so courses and tables immediately below inherit the right semester_code.
     recent_sem_code: str | None = None
-
+    
     with pymupdf.open(str(pdf_path)) as doc:
         for page_idx in range(len(doc)):
             page_num = page_idx + 1
@@ -512,7 +512,7 @@ def _segment_bos_pdf(pdf_path: Path, document_id: str, document_name: str, branc
             raw_page_text = page.get_text("text") or ""
             if not raw_page_text.strip():
                 continue
-
+            
             # TOC pages are standalone parents (never swallow into a course or definition).
             if _is_toc_page(page_num, raw_page_text):
                 _flush()
@@ -629,7 +629,7 @@ def _segment_bos_pdf(pdf_path: Path, document_id: str, document_name: str, branc
                     }
                     prev_text_on_page = txt
                     continue
-
+                    
                 # 3. Check front-matter definition sections (only before detailed syllabus courses start,
                 #    or on early pages <= 12).
                 if page_num <= 12 and _DEFINITION_HEADER_RE.search(txt):
@@ -652,7 +652,7 @@ def _segment_bos_pdf(pdf_path: Path, document_id: str, document_name: str, branc
                         }
                         prev_text_on_page = txt
                         continue
-
+                        
                 # 4. Otherwise append to active parent (never drop any text or headings!).
                 if active is not None:
                     # Do NOT keep appending unrelated subsequent pages into a finished semester_table.
@@ -869,7 +869,7 @@ def build_child_chunks(parents: list[dict]) -> list[dict]:
                 "content": f"{header}\n{body}",
             })
             global_idx += 1
-
+        
     return children
 
 
